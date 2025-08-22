@@ -189,7 +189,7 @@ export abstract class BaseAgent<T extends z.ZodType, M = unknown> {
       logger.error(`[${this.modelName}] LLM call failed in manual extraction mode:`, error);
       throw error;
     }
-    const errorMessage = `Failed to parse response: ${response}`;
+    const errorMessage = `Failed to parse response: ${Response}`;
     logger.error(errorMessage);
     throw new Error('Could not parse response');
   }

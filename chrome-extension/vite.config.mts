@@ -22,11 +22,12 @@ export default defineConfig({
   server: {
     // Restrict CORS to only allow localhost
     cors: {
-      origin: ['http://localhost:5173', 'http://localhost:3000'],
+      origin: ['http://localhost:5173', 'http://localhost:3000', 'http://localhost:8081'],
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
       credentials: true
     },
     host: 'localhost',
+    port:8081,
     sourcemapIgnoreList: false,
   },
   plugins: [

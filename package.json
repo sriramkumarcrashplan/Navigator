@@ -1,7 +1,7 @@
 {
-  "name": "nanobrowser",
+  "name": "CrashPlan Navigator",
   "version": "0.1.8",
-  "description": "AI web automation tool",
+  "description": "Automation assistant",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

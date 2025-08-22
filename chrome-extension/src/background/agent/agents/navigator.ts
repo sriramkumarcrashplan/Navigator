@@ -26,6 +26,11 @@ import { HistoryTreeProcessor } from '@src/background/browser/dom/history/servic
 import { AgentStepRecord } from '../history';
 import { type DOMHistoryElement } from '@src/background/browser/dom/history/view';
 
+// 🔹 NEW IMPORTS for Route support
+import { RouteManager, RouteContext } from '../routeManager';
+import { NavigatorResponse, GoToRouteAction } from '../types';
+import { navigatorSystemPromptTemplate } from '../prompts/templates/navigator';
+
 const logger = createLogger('NavigatorAgent');
 
 interface ParsedModelOutput {
@@ -73,6 +78,10 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
   private actionRegistry: NavigatorActionRegistry;
   private jsonSchema: Record<string, unknown>;
   private _stateHistory: BrowserStateHistory | null = null;
+
+  // 🔹 NEW PROPERTIES for Route support
+  private currentRouteContext?: RouteContext;
+  private baseAppUrl: string = 'https://app.yourdomain.com'; // Configure as needed
 
   constructor(
     actionRegistry: NavigatorActionRegistry,
@@ -131,7 +140,7 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
         return {
           current_state: toolCall.args.currentState,
           action: [...toolCall.args.action],
-        };
+        } as any;
       }
       throw new Error('Could not parse response');
     }
@@ -177,13 +186,13 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
         return agentOutput;
       }
 
-      const actions = this.fixActions(modelOutput);
-      modelOutput.action = actions;
+      const actions = this.fixActions(modelOutput as any);
+      (modelOutput as any).action = actions;
       modelOutputString = JSON.stringify(modelOutput);
 
       // remove the last state message from memory before adding the model output
       this.removeLastStateMessageFromMemory();
-      this.addModelOutputToMemory(modelOutput);
+      this.addModelOutputToMemory(modelOutput as any);
 
       // take the actions
       actionResults = await this.doMultiAction(actions);
@@ -228,7 +237,7 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
 
       logger.error(errorString);
       this.context.emitEvent(Actors.NAVIGATOR, ExecutionState.STEP_FAIL, errorString);
-      agentOutput.error = errorMessage;
+      (agentOutput as any).error = errorMessage;
       return agentOutput;
     } finally {
       // if the task is cancelled, remove the last state message from memory and emit event
@@ -249,12 +258,207 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
           });
         });
 
-        const history = new AgentStepRecord(modelOutputString, actionResultsCopy, browserStateHistory);
+        const history = new AgentStepRecord(modelOutputString as any, actionResultsCopy, browserStateHistory);
         this.context.history.history.push(history);
 
         // logger.info('All history', JSON.stringify(this.context.history, null, 2));
       }
     }
+  }
+
+  /**
+   * 🔹 NEW helper used by navigateWithRoute to get a plan without executing actions
+   */
+  protected async navigate(userPrompt: string, context: any): Promise<{ current_state: any; action: any[] }> {
+    // We mimic the planning phase of execute(), but we don't run actions.
+    const messageManager = this.context.messageManager;
+    await this.addStateMessageToMemory();
+
+    // Prepare/collect messages and invoke the model
+    const inputMessages = messageManager.getMessages();
+    const modelOutput = await this.invoke(inputMessages);
+
+    const actions = this.fixActions(modelOutput as any);
+    (modelOutput as any).action = actions;
+
+    // We intentionally do NOT remove the state message or push history here.
+    return {
+      current_state: (modelOutput as any).current_state,
+      action: actions,
+    };
+  }
+
+  /**
+   * Enhanced navigation with route awareness
+   */
+  async navigateWithRoute(userPrompt: string, context: any, suggestedRoute?: string): Promise<NavigatorResponse> {
+    let targetRoute = suggestedRoute;
+
+    // If no suggested route, analyze the prompt
+    if (!targetRoute) {
+      const routeAnalysis = RouteManager.findMatchingRoute(userPrompt);
+      targetRoute = routeAnalysis.route;
+
+      // Update context with route information
+      this.currentRouteContext = RouteManager.createRouteContext(
+        targetRoute,
+        routeAnalysis.matchedTriggers,
+        routeAnalysis.confidence,
+        this.getCurrentRoute(context),
+      );
+    }
+
+    // Get the basic navigation plan (current_state + actions), without executing
+    const basicNavResult: any = await this.navigate(userPrompt, context);
+
+    // Enhance with route information
+    const enhancedResult: NavigatorResponse = {
+      ...basicNavResult,
+      current_state: {
+        ...basicNavResult.current_state,
+        currentRoute: this.getCurrentRoute(context),
+        routeTransition: this.currentRouteContext
+          ? {
+              from: this.currentRouteContext.currentRoute || 'unknown',
+              to: this.currentRouteContext.targetRoute,
+              reason: `Route selected based on user intent: ${this.currentRouteContext.matchedTriggers.join(', ')}`,
+            }
+          : undefined,
+      },
+      routeContext: this.currentRouteContext,
+    } as any;
+
+    // If we need to navigate to a different route, prepend route navigation action
+    if (targetRoute && this.shouldNavigateToRoute(context, targetRoute)) {
+      const routeAction: GoToRouteAction = {
+        type: 'go_to_route',
+        targetRoute,
+        baseUrl: this.baseAppUrl,
+        context: this.currentRouteContext!,
+        intent: `Navigate to ${targetRoute} to accomplish user's task`,
+      };
+
+      // Convert to standard go_to_url action
+      const urlAction = {
+        go_to_url: {
+          intent: routeAction.intent,
+          url: this.baseAppUrl + targetRoute,
+        },
+      } as Record<string, unknown>;
+
+      // Prepend route navigation to actions
+      enhancedResult.action = [urlAction as any, ...enhancedResult.action];
+    }
+
+    return enhancedResult;
+  }
+
+  /**
+   * Check if we should navigate to a different route
+   */
+  private shouldNavigateToRoute(context: any, targetRoute: string): boolean {
+    const currentRoute = this.getCurrentRoute(context);
+
+    // Don't navigate if we're already on the target route
+    if (currentRoute === targetRoute) {
+      return false;
+    }
+
+    // Navigate if we're not on any recognized route
+    if (!currentRoute || currentRoute === '/') {
+      return true;
+    }
+
+    // Navigate if target route is different and has good confidence
+    if (this.currentRouteContext && this.currentRouteContext.confidence > 0.6) {
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Extract current route from browser context
+   */
+  private getCurrentRoute(context: any): string | undefined {
+    const currentUrl = this.extractCurrentUrl(context);
+    if (!currentUrl) return undefined;
+
+    try {
+      const url = new URL(currentUrl);
+      return url.pathname;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Extract current URL from context
+   */
+  private extractCurrentUrl(context: any): string | undefined {
+    // Adapt this to your context structure
+    return context?.currentTab?.url || context?.url;
+  }
+
+  /**
+   * Validate that we're on the expected route after navigation
+   */
+  async validateRouteNavigation(expectedRoute: string, actualUrl: string): Promise<boolean> {
+    try {
+      const url = new URL(actualUrl);
+      return url.pathname === expectedRoute;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Get route-specific navigation instructions
+   */
+  getRouteNavigationInstructions(route: string): string {
+    const routeInfo = RouteManager.getRouteInfo(route);
+    if (!routeInfo) return '';
+
+    const instructions: Record<string, string> = {
+      dashboard: 'Look for dashboard widgets, summary cards, and overview information',
+      authentication: 'Handle authentication flows carefully, do not auto-fill credentials',
+      asset_management: 'Focus on management interfaces for the specific asset type',
+      user_management: 'Look for user operations, profiles, and management tools',
+      administration: 'Look for policy configuration and administrative controls',
+      monitoring: 'Focus on activity logs, security events, and monitoring dashboards',
+      settings: 'Look for configuration options and preference settings',
+      system: 'Handle CRUD operations appropriately with proper validation',
+    };
+
+    return instructions[routeInfo.category] || 'Navigate and interact with available elements';
+  }
+
+  /**
+   * Handle route-specific errors
+   */
+  handleRouteError(route: string, error: any): any {
+    const routeInfo = RouteManager.getRouteInfo(route);
+
+    if (!routeInfo) {
+      return {
+        type: 'unknown_route',
+        message: `Unknown route: ${route}`,
+        suggestion: 'Use default route /dashboard',
+      };
+    }
+
+    // Get alternative routes in the same category
+    const alternatives = RouteManager.getRoutesByCategory(routeInfo.category)
+      .filter(r => r.route !== route)
+      .slice(0, 2);
+
+    return {
+      type: 'route_navigation_failed',
+      message: `Failed to navigate to ${route}`,
+      alternatives: alternatives.map(r => r.route),
+      suggestion:
+        alternatives.length > 0 ? `Try alternative route: ${alternatives[0].route}` : 'Use default route /dashboard',
+    };
   }
 
   /**
@@ -322,31 +526,31 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
    */
   private fixActions(response: this['ModelOutput']): Record<string, unknown>[] {
     let actions: Record<string, unknown>[] = [];
-    if (Array.isArray(response.action)) {
+    if (Array.isArray((response as any).action)) {
       // if the item is null, skip it
-      actions = response.action.filter((item: unknown) => item !== null);
+      actions = ((response as any).action as any[]).filter((item: unknown) => item !== null) as any;
       if (actions.length === 0) {
-        logger.warning('No valid actions found', response.action);
+        logger.warning('No valid actions found', (response as any).action);
       }
-    } else if (typeof response.action === 'string') {
+    } else if (typeof (response as any).action === 'string') {
       try {
-        logger.warning('Unexpected action format', response.action);
+        logger.warning('Unexpected action format', (response as any).action);
         // First try to parse the action string directly
-        actions = JSON.parse(response.action);
+        actions = JSON.parse((response as any).action as any);
       } catch (parseError) {
         try {
           // If direct parsing fails, try to fix the JSON first
-          const fixedAction = repairJsonString(response.action);
+          const fixedAction = repairJsonString((response as any).action as any);
           logger.info('Fixed action string', fixedAction);
           actions = JSON.parse(fixedAction);
         } catch (error) {
-          logger.error('Invalid action format even after repair attempt', response.action);
+          logger.error('Invalid action format even after repair attempt', (response as any).action);
           throw new Error('Invalid action output format');
         }
       }
     } else {
       // if the action is neither an array nor a string, it should be an object
-      actions = [response.action];
+      actions = [(response as any).action as any];
     }
     return actions;
   }
@@ -364,7 +568,7 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
 
     for (const [i, action] of actions.entries()) {
       const actionName = Object.keys(action)[0];
-      const actionArgs = action[actionName];
+      const actionArgs = (action as any)[actionName];
       try {
         // check if the task is paused or stopped
         if (this.context.paused || this.context.stopped) {
@@ -404,7 +608,7 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
           const domElement = browserState.selectorMap.get(indexArg);
           if (domElement) {
             const interactedElement = HistoryTreeProcessor.convertDomElementToHistoryElement(domElement);
-            result.interactedElement = interactedElement;
+            (result as any).interactedElement = interactedElement;
             logger.info('Interacted element', interactedElement);
             logger.info('Result', result);
           }
@@ -497,13 +701,13 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
     }
 
     const updatedActions: (Record<string, unknown> | null)[] = [];
-    for (let i = 0; i < parsedOutput.action!.length; i++) {
-      const result = historyItem.result[i];
+    for (let i = 0; i < (parsedOutput.action as any)!.length; i++) {
+      const result = (historyItem.result as any)[i];
       if (!result) {
         break;
       }
-      const interactedElement = result.interactedElement;
-      const currentAction = parsedOutput.action![i];
+      const interactedElement = (result as any).interactedElement;
+      const currentAction = (parsedOutput.action as any)![i];
 
       // Skip null actions
       if (currentAction === null) {
@@ -513,12 +717,12 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
 
       // If there's no interacted element, just use the action as is
       if (!interactedElement) {
-        updatedActions.push(currentAction);
+        updatedActions.push(currentAction as any);
         continue;
       }
 
-      const updatedAction = await this.updateActionIndices(interactedElement, currentAction, state);
-      updatedActions.push(updatedAction);
+      const updatedAction = await this.updateActionIndices(interactedElement, currentAction as any, state);
+      updatedActions.push(updatedAction as any);
 
       if (updatedAction === null) {
         throw new Error(`Could not find matching element ${i} in current page`);
@@ -632,13 +836,13 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
     );
 
     // If no current element found or it doesn't have a highlight index, return null
-    if (!currentElement || currentElement.highlightIndex === null) {
+    if (!currentElement || (currentElement as any).highlightIndex === null) {
       return null;
     }
 
     // Get action name and args
     const actionName = Object.keys(action)[0];
-    const actionArgs = action[actionName] as Record<string, unknown>;
+    const actionArgs = (action as any)[actionName] as Record<string, unknown>;
 
     // Get the action instance to access the index
     const actionInstance = this.actionRegistry.getAction(actionName);
@@ -650,14 +854,17 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
     const oldIndex = actionInstance.getIndexArg(actionArgs);
 
     // If the index has changed, update it
-    if (oldIndex !== null && oldIndex !== currentElement.highlightIndex) {
+    if (oldIndex !== null && oldIndex !== (currentElement as any).highlightIndex) {
       // Create a new action object with the updated index
       const updatedAction: Record<string, unknown> = { [actionName]: { ...actionArgs } };
 
       // Update the index in the action arguments
-      actionInstance.setIndexArg(updatedAction[actionName] as Record<string, unknown>, currentElement.highlightIndex);
+      actionInstance.setIndexArg(
+        updatedAction[actionName] as Record<string, unknown>,
+        (currentElement as any).highlightIndex,
+      );
 
-      logger.info(`Element moved in DOM, updated index from ${oldIndex} to ${currentElement.highlightIndex}`);
+      logger.info(`Element moved in DOM, updated index from ${oldIndex} to ${(currentElement as any).highlightIndex}`);
       return updatedAction;
     }
 
